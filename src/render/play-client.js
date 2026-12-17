@@ -1653,6 +1653,36 @@ function uiVideoTexture(t, tex) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   uiVideos.set(t.id, { ...t.video, tex, w: t.w, h: t.h, used: 0, clip: null, loading: false });
 }
+const nativeAudio = window.nt04Audio;
+const NATIVE_AUDIO_RATE = 48000;
+function clipAudio(hdr, parts) {
+  if (!hdr || !parts.length) return null;
+  const n = parts.reduce((k, p) => k + p[0].length, 0), pcm = actx ? null : Array.from({ length: hdr.channels }, () => new Float32Array(n));
+  const buffer = actx ? actx.createBuffer(hdr.channels, Math.max(1, n), hdr.rate) : null;
+  for (let ch = 0; ch < hdr.channels; ch++) {
+    const data = buffer ? buffer.getChannelData(ch) : pcm[ch];
+    let o = 0;
+    for (const p of parts) { data.set(p[ch], o); o += p[ch].length; }
+  }
+  return { rate: hdr.rate, pcm, buffer };
+}
+function pumpClipAudio(state, audio, seconds) {
+  if (!nativeAudio || !audio?.pcm || state.audioFailed) return;
+  const end = Math.min(Math.ceil(audio.pcm[0].length * NATIVE_AUDIO_RATE / audio.rate), Math.floor(Math.max(0, seconds) * NATIVE_AUDIO_RATE));
+  if (state.audioPos === undefined) state.audioPos = 0;
+  const frames = Math.min(end - state.audioPos, Math.ceil(NATIVE_AUDIO_RATE * 0.02));
+  if (frames <= 0) return;
+  const pcm = new Int16Array(frames * 2), left = audio.pcm[0], right = audio.pcm[Math.min(1, audio.pcm.length - 1)];
+  for (let i = 0; i < frames; i++) {
+    const at = (state.audioPos + i) * audio.rate / NATIVE_AUDIO_RATE, i0 = Math.floor(at), i1 = Math.min(audio.pcm[0].length - 1, i0 + 1), f = at - i0;
+    const l = left[i0] + (left[i1] - left[i0]) * f, r = right[i0] + (right[i1] - right[i0]) * f;
+    pcm[i * 2] = Math.max(-32768, Math.min(32767, Math.round(l * 32767)));
+    pcm[i * 2 + 1] = Math.max(-32768, Math.min(32767, Math.round(r * 32767)));
+  }
+  const queued = nativeAudio(NATIVE_AUDIO_RATE, pcm);
+  if (queued < 0) { state.audioFailed = true; console.warn("movie audio: native output is unavailable"); }
+  else if (queued < 120) state.audioPos += frames;
+}
 // fetch and split a clip: MAD frames, and the whole soundtrack as an AudioBuffer (when the page has sound)
 const clipCache = new Map();                                          // the last few clips (the main menu replays its five)
 async function loadClip(file, index) {
@@ -1663,16 +1693,12 @@ async function loadClip0(file, index) {
   eaMad ??= await import("/ea-mad.mjs");
   const r = await fetch(`/movie?file=${encodeURIComponent(file)}&index=${index}`); if (!r.ok) throw new Error(`${file} #${index}: ${r.status}`);
   const buf = new Uint8Array(await r.arrayBuffer()), chunks = eaMad.eaChunks(buf);
-  let hdr = null, ad = null, audio = null; const parts = [];
+  let hdr = null, ad = null; const parts = [];
   for (const c of chunks) {
     if (c.tag === "SCHl") { hdr = eaMad.eaAudioHeader(buf, c.off, c.len); ad = new eaMad.EaAdpcm(hdr.channels, hdr.revision === 3 ? 2 : hdr.revision === 4 ? 3 : 1); }
     else if (c.tag === "SCDl" && ad) { try { parts.push(ad.decode(buf, c.off + 8, c.len - 8)); } catch {} }
   }
-  if (actx && hdr && parts.length) {
-    const n = parts.reduce((k, p) => k + p[0].length, 0); audio = actx.createBuffer(hdr.channels, Math.max(1, n), hdr.rate);
-    for (let ch = 0; ch < hdr.channels; ch++) { const d = audio.getChannelData(ch); let o = 0; for (const p of parts) { d.set(p[ch], o); o += p[ch].length; } }
-  }
-  return { buf, frames: chunks.filter(c => c.tag.startsWith("MAD")), audio };
+  return { buf, frames: chunks.filter(c => c.tag.startsWith("MAD")), audio: clipAudio(hdr, parts) };
 }
 let uiVideoTicking = false;
 function uiVideoUsed(id) {
@@ -1688,9 +1714,10 @@ function uiVideoUsed(id) {
 }
 function uiVideoStart(v) {
   v.dec = new eaMad.MadDecoder(); v.k = 0; v.next = 0; v.ended = false;
-  const sound = !!(v.clip.audio && actx), clock = sound ? () => actx.currentTime : () => performance.now() / 1000;   // the soundtrack's clock when there is one
+  const sound = !!(v.clip.audio?.buffer && actx), clock = sound ? () => actx.currentTime : () => performance.now() / 1000;
+  v.nativeSound = !sound && !!(v.clip.audio?.pcm && nativeAudio); v.audioPos = 0; v.audioFailed = false;
   v.t0 = clock() + 0.05; v.clock = () => clock() - v.t0;
-  if (sound) { v.src = actx.createBufferSource(); v.src.buffer = v.clip.audio; v.src.connect(again); v.src.start(v.t0); }
+  if (sound) { v.src = actx.createBufferSource(); v.src.buffer = v.clip.audio.buffer; v.src.connect(again); v.src.start(v.t0); }
 }
 function uiVideoStop(v) { try { v.src?.stop(); } catch {} v.src = null; v.clip = null; v.dec = null; v.loading = false; v.rgba = null; }
 function uiVideosStop() { for (const v of uiVideos.values()) uiVideoStop(v); uiVideos.clear(); }
@@ -1701,7 +1728,8 @@ function uiVideoTick() {
     if (uiDrawnAt - v.used > 1000) { if (v.clip || v.loading) uiVideoStop(v); continue; }   // the UI went on without it (not just a stalled page)
     live++; if (!v.clip || v.ended) continue;
     let now = v.clock(); const fr = v.clip.frames; let shown = null;
-    if (!v.src && now - v.next > 0.5) { v.t0 += now - v.next; now = v.next; }   // the page stalled: carry on from here (a soundtrack keeps its own time)
+    if (v.nativeSound) pumpClipAudio(v, v.clip.audio, now);
+    if (!v.src && !v.nativeSound && now - v.next > 0.5) { v.t0 += now - v.next; now = v.next; }   // the page stalled: carry on from here (a soundtrack keeps its own time)
     while (v.next <= now) {
       if (v.k >= fr.length) { v.ended = true; break; }                // the game moves on itself (it times the clip too)
       const c = fr[v.k++]; let f; try { f = v.dec.decode(v.clip.buf, c.off, c.len); } catch { continue; }
@@ -1736,11 +1764,11 @@ async function startMovie(m) {
       else if (c.tag === "SCDl" && ad) { try { parts.push(ad.decode(buf, c.off + 8, c.len - 8)); } catch {} }
     }
     audioStart();
-    if (actx && hdr && parts.length) {
-      const n = parts.reduce((k, p) => k + p[0].length, 0), ab = actx.createBuffer(hdr.channels, Math.max(1, n), hdr.rate);
-      for (let ch = 0; ch < hdr.channels; ch++) { const d = ab.getChannelData(ch); let o = 0; for (const p of parts) { d.set(p[ch], o); o += p[ch].length; } }
-      st.src = actx.createBufferSource(); st.src.buffer = ab; st.src.connect(again);
+    st.audio = clipAudio(hdr, parts);
+    if (actx && st.audio?.buffer) {
+      st.src = actx.createBufferSource(); st.src.buffer = st.audio.buffer; st.src.connect(again);
     }
+    st.nativeSound = !st.src && !!(st.audio?.pcm && nativeAudio); st.audioPos = 0; st.audioFailed = false;
     st.clock = () => actx && st.src ? actx.currentTime : performance.now() / 1000;
     st.t0 = st.clock() + 0.05; st.src?.start(st.t0);
     requestAnimationFrame(movieTick);
@@ -1748,7 +1776,7 @@ async function startMovie(m) {
 }
 function movieTick() {
   const st = movie; if (!st || st.done) return;
-  const now = st.clock() - st.t0; let shown = null;
+  const now = st.clock() - st.t0; if (st.nativeSound) pumpClipAudio(st, st.audio, now); let shown = null;
   while (st.k < st.frames.length && st.next <= now) {
     const c = st.frames[st.k++]; let f;
     try { f = st.dec.decode(st.buf, c.off, c.len); } catch (e) { console.warn("movie frame", e); continue; }
