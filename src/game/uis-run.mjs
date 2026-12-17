@@ -13,13 +13,46 @@ import { convertXbe } from "../setup/xbe2pe.mjs";
 import { decodeMMAP } from "./mmap-tex.mjs";
 import { screensIn } from "./uis-screen.mjs";
 import { UIVM } from "./uis-vm.mjs";
-import { Assets, Canvas, renderScreen, W } from "./uis-render.mjs";
+import { Assets, Canvas, renderScreen, rotateTexture180, W } from "./uis-render.mjs";
 import { openDatabases } from "./nascar-db.mjs";
 import { installNatives } from "./uis-natives.mjs";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
+
+export function talladegaNightPhotoEntries(db) {
+  const rows = db?.tables?.get("TRCK")?.rows ?? [];
+  const entries = new Set();
+  for (const t of rows) {
+    if (t.TRID >= 65 || Number(t.TNIT) !== 1 || !/talladega/i.test(`${t.TRNM ?? ""} ${t.TSNM ?? ""}`)) continue;
+    if (!Number.isInteger(t.TAID) || t.TAID <= 0 || t.TAID >= 36) continue;
+    entries.add(t.TAID + 36);
+    entries.add(t.TAID + 72);
+  }
+  return entries;
+}
+
+export function talladegaNightPhotoDynamic(assets, db, log = () => {}) {
+  const entries = talladegaNightPhotoEntries(db), corrected = new Map(), failed = new Set();
+  return (group, entry) => {
+    if (assets.groupName(group) !== "uis_trpc" || !entries.has(entry)) return undefined;
+    if (assets.override("uis_trpc", entry)) return undefined;
+    if (corrected.has(entry)) return corrected.get(entry);
+    if (failed.has(entry)) return undefined;
+    try {
+      const bundle = assets.bundle(group), data = bundle?.entry(entry);
+      if (!data || data.toString("latin1", 0, 4) !== "MMAP") throw new Error("missing MMAP texture");
+      const tex = rotateTexture180(decodeMMAP(data));
+      corrected.set(entry, tex);
+      return tex;
+    } catch (e) {
+      failed.add(entry);
+      log(`Talladega night map entry ${entry}: ${e.message}`);
+      return undefined;
+    }
+  };
+}
 
 export function openScreen(dataDir, group, screen, { trace = false, natives = {}, time = 3000, args = [], stubs = false, presses = [], gap = 600, onPress = null, saveDir, config, seed = null } = {}) {
   const assets = new Assets(dataDir), logs = [];
@@ -70,6 +103,9 @@ export function openScreen(dataDir, group, screen, { trace = false, natives = {}
       dyn.set(entry, { sig, tex }); return tex;
     };
   }
+  const trackPhotoDynamic = talladegaNightPhotoDynamic(assets, game?.game?.db ?? db, s => logs.push(s));
+  const previousDynamic = assets.dynamic;
+  assets.dynamic = (group, entry) => trackPhotoDynamic(group, entry) ?? previousDynamic?.(group, entry);
   const g = parseTerf(readFileSync(join(dataDir, "UIS_GSCR.DAT")));
   vm.loadScreen(g.entry(0), 18, 0, { isGlobal: true });
   const all = screensIn(readFileSync(join(dataDir, "UIS_ALL.DAT")));
