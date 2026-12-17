@@ -133,6 +133,7 @@ export function startWindowHost({ width = 1280, height = 960, title = "NASCAR Th
   let menu = null;   // (the settings menu, F10: made below)
   const win = {
     document, localStorage, requestAnimationFrame, cancelAnimationFrame: () => {}, WebSocket, createImageBitmap, fetch,
+    nt04Audio: (rate, pcm) => N.audio(rate, pcm, audio.muted ? 0 : (audio.volume ?? 0.7), 120),
     location: { host: "window", search: query, href: "nt04://window/" + query, reload() {} },
     navigator: { getGamepads: () => menu?.open ? [] : gamepads(), userAgent: "nt04-window" }   /* (the settings menu takes the controllers while open) */, devicePixelRatio: 1,
     performance, clearTimeout, clearInterval, queueMicrotask, console,
