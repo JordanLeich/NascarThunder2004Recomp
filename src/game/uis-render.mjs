@@ -137,6 +137,15 @@ export class Assets {
 }
 
 export const VideoGroups = new Set([14, 32, 33, 34, 35]);
+export function rotateTexture180(tex) {
+  const rgba = new Uint8Array(tex.rgba.length), { width, height } = tex;
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const src = ((height - 1 - y) * width + width - 1 - x) * 4, dst = (y * width + x) * 4;
+    rgba.set(tex.rgba.subarray(src, src + 4), dst);
+  }
+  return { ...tex, rgba };
+}
+
 function firstVideoFrame(path, entry) {
   const out = new Uint8Array(512 * 256 * 4); for (let i = 3; i < out.length; i += 4) out[i] = 255;
   try {
